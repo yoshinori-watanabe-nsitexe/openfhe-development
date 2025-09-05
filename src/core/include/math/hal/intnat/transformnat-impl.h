@@ -49,6 +49,15 @@
 #include <map>
 #include <vector>
 
+#include <iostream>
+#include <typeinfo>
+#include <cstdlib>
+
+#define TIME_DEEP
+#include <chrono>
+#include <mutex>
+inline std::mutex cout_mutex;
+
 namespace intnat {
 
 using namespace lbcrypto;
@@ -299,12 +308,62 @@ void NumberTheoreticTransformNat<VecType>::ForwardTransformToBitReverse(const Ve
 }
 
 template <typename VecType>
+std::chrono::system_clock::time_point NumberTheoreticTransformNat<VecType>::TimeDeep(const char* str, std::chrono::system_clock::time_point start)
+{
+	std::chrono::system_clock::time_point end = std::chrono::system_clock::now();
+    double res = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+	std::cout << str << res << std::endl;
+    return std::chrono::system_clock::now();
+}
+
+template <typename VecType>
 void NumberTheoreticTransformNat<VecType>::ForwardTransformToBitReverseInPlace(const VecType& rootOfUnityTable,
                                                                                const VecType& preconRootOfUnityTable,
-                                                                               VecType* element) {
-    auto modulus{element->GetModulus()};
-    uint32_t n(element->GetLength() >> 1), t{n}, logt{GetMSB(t)};
-    for (uint32_t m{1}; m < n; m <<= 1, t >>= 1, --logt) {
+                                                                               const VecType& rootOfUnityInvTable,
+                                                                               const VecType& preconRootOfUnityInvTable,
+                                                                               VecType* element)
+    //
+    // NTT based on the Cooley-Tukey (CT) butterfly
+    // Inputs: element (vector of size n in standard ordering)
+    //         rootOfUnityTable (precomputed roots of unity in bit-reversed ordering)
+    // Output: NTT(element) in bit-reversed ordering
+    //
+    // for (m = 1, t = n, logt = log(t); m < n; m=2*m, t=t/2, --logt) do
+    //     for (i = 0; i < m; ++i) do
+    //         omega = rootOfUnityInverseTable[i + m]
+    //         for (j1 = (i << logt), j2 = (j1 + t); j1 < j2; ++j1) do
+    //             loVal = element[j1 + 0]
+    //             hiVal = element[j1 + t]*omega
+    //             element[j1 + 0] = (loVal + hiVal) mod modulus
+    //             element[j1 + t] = (loVal - hiVal) mod modulus
+    //
+{
+    const auto modulus{element->GetModulus()};
+	
+	#if 0
+	// test
+	for (uint32_t i = 0; i < element->GetLength(); ++i) {
+		(*element)[i] = i + 1;
+	}
+	Twist(rootOfUnityTable, preconRootOfUnityTable, element);
+	#endif
+	
+	VecType *vec_E = new VecType(element->GetLength());
+	for (uint32_t i = 0; i < element->GetLength(); ++i) {
+		(*vec_E)[i] = (*element)[i];
+	}
+	vec_E->SetModulus(element->GetModulus());
+
+#ifdef TIME_D
+	std::lock_guard<std::mutex> lock(cout_mutex);
+	std::chrono::system_clock::time_point start, end;
+    {
+    	start = std::chrono::system_clock::now();
+    }
+#endif
+	
+    const uint32_t n(element->GetLength() >> 1);
+    for (uint32_t m{1}, t{n}, logt{GetMSB(t)}; m < n; m <<= 1, t >>= 1, --logt) {
         for (uint32_t i{0}; i < m; ++i) {
             auto omega{rootOfUnityTable[i + m]};
             auto preconOmega{preconRootOfUnityTable[i + m]};
@@ -331,6 +390,7 @@ void NumberTheoreticTransformNat<VecType>::ForwardTransformToBitReverseInPlace(c
             }
         }
     }
+    // peeled off last ntt stage for performance
     for (uint32_t i{0}; i < (n << 1); i += 2) {
         auto omegaFactor{(*element)[i + 1]};
         auto omega{rootOfUnityTable[(i >> 1) + n]};
@@ -350,11 +410,423 @@ void NumberTheoreticTransformNat<VecType>::ForwardTransformToBitReverseInPlace(c
         (*element)[i + 0] += omegaFactor - (omegaFactor >= (modulus - loVal) ? modulus : 0);
         if (omegaFactor > loVal)
             loVal += modulus;
-        (*element)[i + t] = loVal - omegaFactor;
+        (*element)[i + 1] = loVal - omegaFactor;
 #endif
+    }
+#ifdef TIME_D
+    {
+    	start = TimeDeep("time ref: ", start);
+    }
+#endif
+	
+	// test
+    {
+	    ForwardTransformToBitReverseInPlace_Vectorized(rootOfUnityTable, preconRootOfUnityTable, 
+        	                                           rootOfUnityInvTable, preconRootOfUnityInvTable, vec_E);
+    	for (uint32_t i = 0; i < element->GetLength(); i++) {
+    		if ((*element)[i] != (*vec_E)[i]) {
+                std::cout << "NG index[" << i << "]:vec=" << (*vec_E)[i] << ", ref=" << (*element)[i] << std::endl;
+    		}
+    	}
+    	delete vec_E;
     }
 }
 
+template <typename VecType>
+uint32_t NumberTheoreticTransformNat<VecType>::GetBitReverseNum(uint32_t x, uint32_t bitLen)
+{
+	uint32_t re = 0;
+	for (uint32_t i = 0; i < bitLen; ++i) {
+		re = (re << 1) | (x & 1);
+		x >>= 1;
+	}
+	
+	return re;
+}
+
+	
+template <typename VecType>
+VecType NumberTheoreticTransformNat<VecType>::BitReverseConst(const VecType& input)
+{
+	uint32_t n = input.GetLength();
+	uint32_t bitLen = GetMSB(n) - 1;
+	
+	VecType out(n);
+	
+	for (uint32_t i = 0; i < n; ++i) {
+		out[GetBitReverseNum(i, bitLen)] = input[i];
+	}
+	
+	return out;
+}
+	
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::BitReverseVec(VecType* array)
+{
+	uint32_t N = array->GetLength();
+	uint32_t bitLen = GetMSB(N) - 1;
+	
+	for (uint32_t i = 0; i < N; ++i) {
+		uint32_t reIdx = GetBitReverseNum(i, bitLen);
+		if (i < reIdx) {
+			auto tmp = (*array)[i];
+			(*array)[i] = (*array)[reIdx];
+			(*array)[reIdx] = tmp;
+		}
+	}
+}
+
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::Twist(const VecType& RoU, const VecType& PRoU, VecType* element)
+{
+	const auto modulus{element->GetModulus()};
+	uint32_t bitLen = GetMSB(element->GetLength()) - 1;
+	
+	for (uint32_t i = 0; i < element->GetLength(); ++i) {
+		uint32_t ri = GetBitReverseNum(i, bitLen);
+		(*element)[i].ModMulFastConstEq(RoU[ri], modulus, PRoU[ri]);
+	}
+}
+
+// SixStepSwap NTTの結果をCooltyTukey NTTと同じ並びになるようスワップする関数
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::SixStepSwap(VecType* in, VecType* out)
+{
+	uint32_t N = in->GetLength();
+
+	for (uint32_t i = 0; i < N - 1; ++i) {
+		(*out)[i] = (*in)[i + 1];
+	}
+	(*out)[N - 1] = (*in)[0];
+	
+	BitReverseVec(out);
+}
+
+// Stockham NTTの結果をCooltyTukey NTTと同じ並びになるようスワップする関数
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::StockhamSwap(VecType* in)
+{
+	uint32_t N = in->GetLength();
+	auto tmp = (*in)[0];
+
+	for (uint32_t i = 0; i < N - 1; ++i) {
+		(*in)[i] = (*in)[i + 1];
+	}
+	(*in)[N - 1] = tmp;
+	
+	BitReverseVec(in);
+}
+	
+// n-th Root of Unityを事前計算
+// ※Coolty Tukeyでは2n-th Root of Unityを使用するが
+//   Stockhamではn-th Root of Unityを使用する
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::CalcRoUArr(VecType* RoU, VecType* PRoU)
+{
+#ifdef TIME_ROU
+	std::lock_guard<std::mutex> lock(cout_mutex);
+	std::chrono::system_clock::time_point start_d;
+	
+	std::cout << "(n, base, mod):(" << RoU->GetLength() << ", " << (*RoU)[1] << ", " << RoU->GetModulus() << ")" << std::endl;
+	
+    start_d = std::chrono::system_clock::now();
+#endif
+	
+	uint32_t n = RoU->GetLength();
+	(*RoU)[0] = 1;
+	
+	// 呼び出し元のStockhamでRoU[1]とPRoU[1]に2n-th Root of UnityとModulusを入れてある前提
+	auto p = RoU->GetModulus();
+	auto base = (*RoU)[1];
+	// n-th Root of Unity
+	base.ModMulFastConstEq(base, p, (*PRoU)[1]);
+	
+	auto nativeModulus = p.ConvertToInt();
+	auto pbase = NativeInteger(base.ConvertToInt())
+                               .PrepModMulConst(nativeModulus);
+
+#ifdef TIME_ROU
+	start_d = TimeDeep("Pre : ", start_d);
+#endif
+	
+	for (uint32_t i = 1; i < n; ++i) {
+		(*RoU)[i] = (*RoU)[i - 1];
+		(*RoU)[i].ModMulFastConstEq(base, p, pbase);
+	}
+	
+#ifdef TIME_ROU
+	start_d = TimeDeep("Mod : ", start_d);
+#endif
+	
+	for (uint32_t i = 0; i < n; ++i) {
+		(*PRoU)[i] = NativeInteger((*RoU)[i].ConvertToInt())
+                                  .PrepModMulConst(nativeModulus);
+	}
+	
+#ifdef TIME_ROU
+	start_d = TimeDeep("PrepMod : ", start_d);
+#endif
+}
+
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::Transpose(VecType* inp, VecType* out, uint32_t n1, uint32_t n2)
+{
+	for (uint32_t i = 0; i < n2; ++i) {
+		for (uint32_t j = 0; j < n1; ++j) {
+			(*out)[j * n2 + i] = (*inp)[i * n1 + j];
+		}
+	}
+}
+
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::StockhamNTT(VecType* RoU, VecType* PRoU, VecType* element, VecType* tmp_e, uint32_t n1, uint32_t n2)
+{
+	const auto modulus = element->GetModulus();
+	
+	uint32_t q = GetMSB(n2);
+	
+	for (uint32_t i = 0; i < n1; ++i) {
+		uint32_t l = n2 >> 1;
+		uint32_t m = 1;
+		for (uint32_t t = 1; t < q; ++t) {
+			for (uint32_t j = 0; j < l; ++j) {
+				uint32_t oidx = j * m;
+				
+				for (uint32_t k = 0; k < m; ++k) {
+					uint32_t il = k + j * m + i * n2;
+					uint32_t ih = il + l * m;
+					
+					uint32_t ol = k + 2 * j * m + i * n2;
+					uint32_t oh = ol + m;
+					
+					auto ol_t = (*element)[il] + (*element)[ih];
+					if (ol_t >= modulus) {
+						ol_t = ol_t - modulus;
+					}
+					
+					auto oh_t = (*element)[il];
+					// 負数にならないように引き算
+					if (oh_t < (*element)[ih]) {
+						oh_t = oh_t - (*element)[ih] + modulus;
+					} else {
+						oh_t = oh_t - (*element)[ih];
+					}
+					
+					auto omega = (*RoU)[oidx];
+					auto preom = (*PRoU)[oidx];
+					oh_t.ModMulFastConstEq(omega, modulus, preom);
+					
+					(*tmp_e)[ol] = ol_t;
+					(*tmp_e)[oh] = oh_t;
+				}
+			}
+			l = l >> 1;
+			m = m << 1;
+			
+    		VecType *tmp = element;
+        	element = tmp_e;
+        	tmp_e = tmp;
+		}
+	}
+}
+	
+#define N1 64
+//#define STOCKHAM 
+#define SIXSTEP
+	
+template <typename VecType>
+void NumberTheoreticTransformNat<VecType>::ForwardTransformToBitReverseInPlace_Vectorized(const VecType& rootOfUnityTable,
+                                                                                          const VecType& preconRootOfUnityTable,
+                                                                                          const VecType& rootOfUnityInvTable,
+                                                                                          const VecType& preconRootOfUnityInvTable,
+                                                                                          VecType* element)
+{
+	auto modulus = element->GetModulus();
+
+#ifdef TIME_D // refと合わせるためここからスタート
+	std::chrono::system_clock::time_point start, end;
+    {
+    	start = std::chrono::system_clock::now();
+    }
+#endif
+	
+	uint32_t n  = element->GetLength();
+	
+#ifdef TIME_DEEP
+	std::lock_guard<std::mutex> lock(cout_mutex);
+	std::chrono::system_clock::time_point start_d;
+    start_d = std::chrono::system_clock::now();
+#endif
+	
+	Twist(rootOfUnityInvTable, preconRootOfUnityInvTable, element);
+
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Twist : ", start_d);
+#endif
+	
+	#if 0
+	// test
+	for (uint32_t i = 0; i < element->GetLength(); ++i) {
+		(*element)[i] = i + 1;
+	}
+	#endif
+
+	// メモリ確保(newとの違いは初回実行時のみメモリ確保がされること)
+	// VecType *RoU_nth = new VecType(n);だと遅いので本手法を採用
+	thread_local std::unique_ptr<VecType> RoU_nth_c;
+	thread_local std::unique_ptr<VecType> PRoU_nth_c;
+	thread_local std::unique_ptr<VecType> tmp_el_c;
+	thread_local uint32_t c_size = 0;
+	thread_local bool isInit = false;
+	
+	if (!RoU_nth_c || c_size != n) {
+		RoU_nth_c = std::make_unique<VecType>(n);
+		PRoU_nth_c = std::make_unique<VecType>(n);
+		tmp_el_c = std::make_unique<VecType>(n);
+		c_size = n;
+		isInit = false;
+	}
+	
+	VecType *RoU_nth = RoU_nth_c.get();
+	VecType *PRoU_nth = PRoU_nth_c.get();
+	VecType *tmp_el = tmp_el_c.get();
+	
+	// RoU計算
+	auto ni =  n >> 1; // ビットリバースなのでここがRoU
+	thread_local auto lastRoU2 = rootOfUnityTable[ni];
+
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Get memory : ", start_d);
+#endif
+	// RoUが前回と違うので再計算
+	if (!isInit || lastRoU2 != rootOfUnityTable[ni]) {
+		// 引数として渡す際の型が不明だったのでRoUに入れて渡す
+		RoU_nth->SetModulus(modulus);
+		(*RoU_nth)[1] = rootOfUnityTable[ni];
+		(*PRoU_nth)[1] = preconRootOfUnityTable[ni];
+		lastRoU2 = rootOfUnityTable[ni];
+		
+		CalcRoUArr(RoU_nth, PRoU_nth);
+	}
+#ifdef TIME_DEEP
+	start_d = TimeDeep("CalcRoUArr : ", start_d);
+#endif
+
+#ifdef STOCKHAM // Stockham
+	StockhamNTT(RoU_nth, PRoU_nth, element, tmp_el, 1, n);
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("StockhamNTT : ", start_d);
+#endif
+	
+// Cooley Tukeyに合わせるためのソート -> in/out:element
+	StockhamSwap(element);
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("StockhamSwap : ", start_d);
+#endif
+	
+#endif // end Stockham
+	
+#ifdef SIXSTEP // Six-Step
+	uint32_t n1 = N1;
+	uint32_t n1_q = GetMSB(n1) - 1;
+	uint32_t n2 = n >> n1_q;
+	uint32_t i, j;
+	
+	uint32_t n3;
+	if (n1 > n2) {
+		n3 = n1;
+	} else {
+		n3 = n2;
+	}
+	
+	thread_local std::unique_ptr<VecType> tmp_ro_c;
+	thread_local std::unique_ptr<VecType> tmp_pr_c;
+	thread_local uint32_t tp_size = 0;
+	
+	if (!tmp_ro_c || tp_size != n3) {
+		tmp_ro_c = std::make_unique<VecType>(n3);
+		tmp_pr_c = std::make_unique<VecType>(n3);
+		tp_size = n3;
+	}
+	
+	VecType *tmp_ro = tmp_ro_c.get();
+	VecType *tmp_pr = tmp_pr_c.get();
+	
+	tmp_el->SetModulus(modulus);
+	
+	// Step 1 -> in:element, out:tmp_el
+	Transpose(element, tmp_el, n1, n2);
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Step 1 : ", start_d);
+#endif
+	
+	// Step 2 -> in:tmp_el, out:tmp_el
+	for (i = 0; i < n2; ++i) {
+		(*tmp_ro)[i] = (*RoU_nth)[i * n1];
+		(*tmp_pr)[i] = (*PRoU_nth)[i * n1];
+	}
+	StockhamNTT(tmp_ro, tmp_pr, tmp_el, element, n1, n2);
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Step 2 : ", start_d);
+#endif
+	
+	// Step 3 -> in:tmp_el, out:tmp_el
+	for (i = 0; i < n1; ++i) {
+		for (j = 0; j < n2; ++j) {
+			uint32_t idx = i * n2 + j;
+			(*tmp_el)[idx].ModMulFastConstEq((*RoU_nth)[i * j], modulus, (*PRoU_nth)[i * j]);
+		}
+	}
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Step 3 : ", start_d);
+#endif
+	
+	// Step 4 -> in:tmp_el, out:element
+	Transpose(tmp_el, element, n2, n1);
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Step 4 : ", start_d);
+#endif
+	
+	// Step 5 -> in:element, out:element
+	for (i = 0; i < n1; ++i) {
+		(*tmp_ro)[i] = (*RoU_nth)[i * n2];
+		(*tmp_pr)[i] = (*PRoU_nth)[i * n2];
+	}
+	StockhamNTT(tmp_ro, tmp_pr, element, tmp_el, n2, n1);
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Step 5 : ", start_d);
+#endif
+	
+	// Step 6 -> in:element, out:tmp_el
+	Transpose(element, tmp_el, n1, n2);
+	
+#ifdef TIME_DEEP
+	start_d = TimeDeep("Step 6 : ", start_d);
+#endif
+	
+// Cooley Tukeyに合わせるためのソート -> in:tmp_el, out:element
+	SixStepSwap(tmp_el, element);
+
+#ifdef TIME_DEEP
+	start_d = TimeDeep("SixStepSwap : ", start_d);
+#endif
+	
+#endif // end Six Step
+	
+#ifdef TIME_D
+    {
+    	start = TimeDeep("time Vec : ", start);
+    }
+#endif
+}
+	
 template <typename VecType>
 void NumberTheoreticTransformNat<VecType>::ForwardTransformToBitReverse(const VecType& element,
                                                                         const VecType& rootOfUnityTable,
@@ -493,14 +965,45 @@ void NumberTheoreticTransformNat<VecType>::InverseTransformFromBitReverse(const 
 template <typename VecType>
 void NumberTheoreticTransformNat<VecType>::InverseTransformFromBitReverseInPlace(
     const VecType& rootOfUnityInverseTable, const VecType& preconRootOfUnityInverseTable, const IntType& cycloOrderInv,
-    const IntType& preconCycloOrderInv, VecType* element) {
+    const IntType& preconCycloOrderInv, VecType* element)
+    //
+    // INTT based on the Gentleman-Sande (GS) butterfly
+    // Inputs: element (vector of size n in bit-reversed ordering)
+    //         rootOfUnityInverseTable (precomputed roots of unity in bit-reversed ordering)
+    //         cycloOrderInv (n inverse)
+    // Output: INTT(element) in standard ordering
+    //
+    // for (m = n/2, t = 1, logt = 1; m >= 1; m=m/2, t=2*t, ++logt) do
+    //     for (i = 0; i < m; ++i) do
+    //         omega = rootOfUnityInverseTable[i + m]
+    //         for (j1 = (i << logt), j2 = (j1 + t); j1 < j2; ++j1) do
+    //             loVal = element[j1 + 0]
+    //             hiVal = element[j1 + t]
+    //             element[j1 + 0] = (loVal + hiVal) mod modulus
+    //             element[j1 + t] = (loVal - hiVal)*omega mod modulus
+    // for (i = 0; i < n; ++i) do
+    //     element[i] = element[i]*cycloOrderInv mod modulus
+    //
+{  
     auto modulus{element->GetModulus()};
+	std::lock_guard<std::mutex> lock(cout_mutex);
+	//std::cout << "Do iNTT modulus:" << modulus << std::endl;
     uint32_t n(element->GetLength());
+    // precomputed omega[bitreversed(1)] * (n inverse). used in final stage of intt.
+    auto omega1Inv{rootOfUnityInverseTable[1].ModMulFastConst(cycloOrderInv, modulus, preconCycloOrderInv)};
+    auto preconOmega1Inv{omega1Inv.PrepModMulConst(modulus)};
+	
+	// test
+	for (uint32_t i = 0; i < element->GetLength(); ++i) {
+		//std::cout << rootOfUnityInverseTable[i] << std::endl;
+	}
+	
+    // peeled off first stage for performance
     for (uint32_t i{0}; i < n; i += 2) {
         auto omega{rootOfUnityInverseTable[(i + n) >> 1]};
         auto preconOmega{preconRootOfUnityInverseTable[(i + n) >> 1]};
-        auto hiVal{(*element)[i + 1]};
         auto loVal{(*element)[i + 0]};
+        auto hiVal{(*element)[i + 1]};
 #if defined(__GNUC__) && !defined(__clang__)
         auto omegaFactor{loVal};
         if (omegaFactor < hiVal)
@@ -509,28 +1012,25 @@ void NumberTheoreticTransformNat<VecType>::InverseTransformFromBitReverseInPlace
         loVal += hiVal;
         if (loVal >= modulus)
             loVal -= modulus;
-        loVal.ModMulFastConstEq(cycloOrderInv, modulus, preconCycloOrderInv);
         omegaFactor.ModMulFastConstEq(omega, modulus, preconOmega);
-        omegaFactor.ModMulFastConstEq(cycloOrderInv, modulus, preconCycloOrderInv);
         (*element)[i + 0] = loVal;
         (*element)[i + 1] = omegaFactor;
 #else
         auto omegaFactor{loVal + (hiVal > loVal ? modulus : 0) - hiVal};
         loVal += hiVal - (hiVal >= (modulus - loVal) ? modulus : 0);
-        loVal.ModMulFastConstEq(cycloOrderInv, modulus, preconCycloOrderInv);
         (*element)[i + 0] = loVal;
         omegaFactor.ModMulFastConstEq(omega, modulus, preconOmega);
-        omegaFactor.ModMulFastConstEq(cycloOrderInv, modulus, preconCycloOrderInv);
         (*element)[i + 1] = omegaFactor;
 #endif
     }
-    for (uint32_t m{n >> 2}, t{2}, logt{2}; m >= 1; m >>= 1, t <<= 1, ++logt) {
+    // inner stages
+    for (uint32_t m{n >> 2}, t{2}, logt{2}; m > 1; m >>= 1, t <<= 1, ++logt) {
         for (uint32_t i{0}; i < m; ++i) {
             auto omega{rootOfUnityInverseTable[i + m]};
             auto preconOmega{preconRootOfUnityInverseTable[i + m]};
             for (uint32_t j1{i << logt}, j2{j1 + t}; j1 < j2; ++j1) {
-                auto hiVal{(*element)[j1 + t]};
                 auto loVal{(*element)[j1 + 0]};
+                auto hiVal{(*element)[j1 + t]};
 #if defined(__GNUC__) && !defined(__clang__)
                 auto omegaFactor{loVal};
                 if (omegaFactor < hiVal)
@@ -551,6 +1051,38 @@ void NumberTheoreticTransformNat<VecType>::InverseTransformFromBitReverseInPlace
             }
         }
     }
+
+    // peeled off final stage to implement optimization where n/2 scalar multiplies
+    // by (n inverse) are incorporated into the omegaFactor calculation.
+    // Please see https://github.com/openfheorg/openfhe-development/issues/872 for details.
+    uint32_t j2{n >> 1};
+    for (uint32_t j1{0}; j1 < j2; ++j1) {
+        auto loVal{(*element)[j1]};
+        auto hiVal{(*element)[j1 + j2]};
+#if defined(__GNUC__) && !defined(__clang__)
+        auto omegaFactor{loVal};
+        if (omegaFactor < hiVal)
+            omegaFactor += modulus;
+        omegaFactor -= hiVal;
+        loVal += hiVal;
+        if (loVal >= modulus)
+            loVal -= modulus;
+        omegaFactor.ModMulFastConstEq(omega1Inv, modulus, preconOmega1Inv);
+        (*element)[j1 + 0]  = loVal;
+        (*element)[j1 + j2] = omegaFactor;
+#else
+        (*element)[j1] += hiVal - (hiVal >= (modulus - loVal) ? modulus : 0);
+        auto omegaFactor = loVal + (hiVal > loVal ? modulus : 0) - hiVal;
+        omegaFactor.ModMulFastConstEq(omega1Inv, modulus, preconOmega1Inv);
+        (*element)[j1 + j2] = omegaFactor;
+#endif
+    }
+	
+	//std::cout << "N inv : " << cycloOrderInv << std::endl;
+    // perform remaining n/2 scalar multiplies by (n inverse)
+	for (uint32_t i = 0; i < j2; ++i) {
+        (*element)[i].ModMulFastConstEq(cycloOrderInv, modulus, preconCycloOrderInv);
+	}
 }
 
 template <typename VecType>
@@ -598,7 +1130,9 @@ void ChineseRemainderTransformFTTNat<VecType>::ForwardTransformToBitReverseInPla
     }
 
     NumberTheoreticTransformNat<VecType>().ForwardTransformToBitReverseInPlace(
-        m_rootOfUnityReverseTableByModulus[modulus], m_rootOfUnityPreconReverseTableByModulus[modulus], element);
+        m_rootOfUnityReverseTableByModulus[modulus], m_rootOfUnityPreconReverseTableByModulus[modulus], 
+    	m_rootOfUnityInverseReverseTableByModulus[modulus], m_rootOfUnityInversePreconReverseTableByModulus[modulus], 
+    	element);
 }
 
 template <typename VecType>
@@ -706,7 +1240,6 @@ void ChineseRemainderTransformFTTNat<VecType>::InverseTransformFromBitReverse(co
 template <typename VecType>
 void ChineseRemainderTransformFTTNat<VecType>::PreCompute(const IntType& rootOfUnity, const usint CycloOrder,
                                                           const IntType& modulus) {
-    // Half of cyclo order
     usint CycloOrderHf = (CycloOrder >> 1);
 
     auto mapSearch = m_rootOfUnityReverseTableByModulus.find(modulus);

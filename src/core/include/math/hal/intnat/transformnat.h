@@ -159,8 +159,22 @@ public:
    * @return none
    */
     void ForwardTransformToBitReverseInPlace(const VecType& rootOfUnityTable, const VecType& preconRootOfUnityTable,
+    	                                     const VecType& rootOfUnityInvTable, const VecType& preconRootOfUnityInvTable,
                                              VecType* element);
-
+    uint32_t GetBitReverseNum(uint32_t x, uint32_t bitLen);
+    void BitReverseVec(VecType* array);
+	VecType BitReverseConst(const VecType& input);
+	void StockhamSwap(VecType* in);
+	void SixStepSwap(VecType* in, VecType* out);
+	void CalcRoUArr(VecType* RoU, VecType* PRoU);
+	void Twist(const VecType& RoU, const VecType& PRoU, VecType* element);
+	void StockhamNTT(VecType* RoU, VecType* PRoU, VecType* element, VecType* tmp_e, uint32_t n1, uint32_t n2);
+	void Transpose(VecType* inp, VecType* out, uint32_t n1, uint32_t n2);
+	std::chrono::system_clock::time_point TimeDeep(const char* str, std::chrono::system_clock::time_point start);
+	void ForwardTransformToBitReverseInPlace_Vectorized(const VecType& rootOfUnityTable, const VecType& preconRootOfUnityTable,
+    	                                                const VecType& rootOfUnityInvTable, const VecType& preconRootOfUnityInvTable,
+                                                        VecType* element);
+	
     /**
    * Copies \p element into \p result and calls InverseTransformFromBitReverseInPlace()
    *
